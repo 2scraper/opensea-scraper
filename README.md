@@ -457,8 +457,9 @@ Same across this family of scrapers.
 * Rows are merged in **page order**, never arrival order.
 
 `stop_reason` is worth reading. `cursor_exhausted` and
-`listed_items_exhausted` both mean COMPLETE; `endpoint_error` and
-`parser_found_nothing` do not.
+`listed_items_exhausted` both mean COMPLETE; `endpoint_error`,
+`browser_closed` (the browser went away mid-run) and `parser_found_nothing`
+do not.
 
 ### Diffing two runs
 

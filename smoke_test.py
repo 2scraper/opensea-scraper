@@ -2243,6 +2243,89 @@ elif scenario == "flags":
                             and flag in text.split("error:", 1)[1]
                             else "exit %s: %s" % (e.code, text[-200:]))
     print(json.dumps(result))
+elif scenario == "browserclosed":
+    # The exception Playwright raises once the browser is gone, by class name
+    # and text (measured 2026-11-27 by killing a local Chromium mid-run).
+    TargetClosedError = type("TargetClosedError", (_E,), {})
+    def closed():
+        return TargetClosedError("Page.wait_for_timeout: Target page, context "
+                                 "or browser has been closed")
+    time.sleep = lambda *a, **k: None
+    fixtures = json.load(open("fixtures_generated.json", encoding="utf-8"))
+    page_one = fixtures["collection"]
+
+    class Page:
+        url = page_one["url"]
+        def __init__(self):
+            self.evaluations = 0
+        def goto(self, *a, **k):
+            return types.SimpleNamespace(status=200)
+        def wait_for_timeout(self, ms):
+            pass
+        def evaluate(self, *a, **k):
+            # Every in-page call after page 1: the browser has gone.
+            self.evaluations += 1
+            raise closed()
+        def screenshot(self, **k):
+            raise closed()
+
+    class Session:
+        def __init__(self, *a, **k):
+            self.page = Page()
+        def open(self):
+            return self
+        def relaunch(self):
+            pass
+        def close(self):
+            pass
+
+    def rows_then_cursor(session, args, pool):
+        outcome = mod.PageOutcome(page_num=1, url=args.url)
+        outcome.products = mod.parse_rows(page_one["html"], page_one["url"],
+                                          page=1, mode="items")
+        outcome.next_cursor = "cursor-after-page-1"
+        outcome.ssr_used = True
+        outcome.state = "content"
+        outcome.final_url = args.url
+        return outcome
+
+    def dies_in_captcha_check(page, args, budget):
+        raise closed()
+
+    result = {}
+    real_first = mod._fetch_first_page
+    for case in ("page1", "page2"):
+        tmp = tempfile.mkdtemp()
+        out = os.path.join(tmp, "out")
+        sys.argv = [engine, "--collection", "boredapeyachtclub", "--pages", "3",
+                    "--retries", "3", "--retry-delay", "0", "--delay", "0",
+                    "--format", "json", "--out", out]
+        args = mod.parse_args()
+        sessions = []
+        def make_session(*a, **k):
+            sessions.append(Session())
+            return sessions[-1]
+        mod._BrowserSession = make_session
+        if case == "page1":
+            mod._fetch_first_page = real_first
+            mod.handle_captcha_if_present = dies_in_captcha_check
+        else:
+            mod._fetch_first_page = rows_then_cursor
+        try:
+            rc = mod.scrape(args)
+        except Exception as e:
+            rc = "uncaught %s" % type(e).__name__
+        meta = {}
+        if os.path.exists(out + ".meta.json"):
+            meta = json.load(open(out + ".meta.json", encoding="utf-8"))
+        rows = (len(json.load(open(out + ".json", encoding="utf-8")))
+                if os.path.exists(out + ".json") else None)
+        result[case] = {"rc": rc, "rows": rows,
+                        "status": meta.get("status"),
+                        "stop_reason": meta.get("stop_reason"),
+                        "pages_failed": meta.get("pages_failed"),
+                        "evaluations": sum(s.page.evaluations for s in sessions)}
+    print(json.dumps(result))
 """
 
 
@@ -2284,6 +2367,71 @@ def test_solve_budget_covers_every_call_site():
     budget = page_flow.SolveBudget(1)
     ok &= check(budget.spend() and not budget.spend() and budget.remaining() == 0,
                 "SolveBudget(1) must allow exactly one purchase")
+    return ok
+
+
+def test_a_closed_browser_is_a_fetch_failure():
+    """A browser that closes mid-run ends the run as a fetch failure.
+
+    Measured 2026-11-27 by killing the local Chromium 1.5 s into page 1:
+    Playwright's TargetClosedError came out of the challenge check's wait,
+    escaped `scrape` and the run ended as a traceback, exit 1 — and on a
+    later page that would have thrown away every row already read. A
+    remote Scraping Browser that closes its session raises the same thing.
+    Nothing more can be read through a closed browser: exit 5 before the
+    first row, exit 6 with the rows gathered so far written, and no retries
+    spent on it.
+    """
+    group("a closed browser is a fetch failure")
+    ok = True
+    result = _drive_engine("playwright_scraper", "browserclosed")
+    ok &= check("error" not in result,
+                "the closed-browser harness did not run: %s"
+                % result.get("error"))
+    first = result.get("page1") or {}
+    ok &= check(first.get("rc") == 5,
+                "a browser that closed on page 1 must exit 5 (nothing was "
+                "read), got %r" % first.get("rc"))
+    ok &= check(first.get("rows") is None,
+                "a run that read nothing must write nothing, wrote %r row(s)"
+                % first.get("rows"))
+    later = result.get("page2") or {}
+    ok &= check(later.get("rc") == 6,
+                "a browser that closed on page 2 must exit 6 with page 1's "
+                "rows kept, got %r" % later.get("rc"))
+    ok &= check(later.get("rows") == fixture("collection")["expect"]["rows"],
+                "page 1's rows must be written, wrote %r"
+                % later.get("rows"))
+    ok &= check(later.get("status") == "partial"
+                and later.get("pages_failed") == [2],
+                "the sidecar must say partial and name page 2, got %r / %r"
+                % (later.get("status"), later.get("pages_failed")))
+    ok &= check(later.get("stop_reason") == "browser_closed",
+                "the stop reason must name the closed browser, got %r"
+                % later.get("stop_reason"))
+    ok &= check(later.get("evaluations") == 1,
+                "a closed browser is not a transport retry: the endpoint was "
+                "asked %r time(s) through it" % later.get("evaluations"))
+    try:
+        import playwright_scraper as engine
+    except ImportError as exc:
+        print("  SKIP  playwright_scraper could not be imported (%s)" % exc)
+        return ok
+    from playwright._impl._errors import TargetClosedError
+    gone = getattr(engine, "_browser_gone", None)
+    ok &= check(gone is not None, "playwright_scraper has no _browser_gone")
+    if gone is None:
+        return ok
+    ok &= check(gone(TargetClosedError()),
+                "the real TargetClosedError must read as a closed browser")
+    for text in ("Page.content: Unable to retrieve content because the page "
+                 "is navigating and changing the content.",
+                 "Execution context was destroyed, most likely because of a "
+                 "navigation.",
+                 "Page.goto: net::ERR_CONNECTION_CLOSED"):
+        ok &= check(not gone(engine.PWError(text)),
+                    "a busy page must not read as a closed browser: %r"
+                    % text[:40])
     return ok
 
 
@@ -2743,6 +2891,7 @@ def main():
     ok &= test_scraper_api_payload_and_status()
     ok &= test_engine_modules_import(skips)
     ok &= test_solve_budget_covers_every_call_site()
+    ok &= test_a_closed_browser_is_a_fetch_failure()
     ok &= test_env_url_never_outranks_builder_flags()
     ok &= test_numeric_flags_refuse_nonsense()
     ok &= test_writes_are_atomic()

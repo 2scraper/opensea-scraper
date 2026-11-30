@@ -21,6 +21,23 @@ was written, because anyone can read it with `git show v0.1.0:CHANGELOG.md`.
 - CI only: the canary now runs weekly (Mondays 06:20 UTC) and on a manual dispatch, with its optional secret `OPENSEA_PROXY` passed on every run; the daily schedule is removed.
 - Docs only: the README's comparison of networks names the 2Captcha Scraping Browser API path by its product name.
 
+### Fixed
+
+- **A browser that closes during page 1 no longer crashes the run.**
+  Playwright raises `TargetClosedError` once the browser is gone (a Scraping
+  Browser session that closed, a local Chromium that died), and it escaped
+  the run from whichever page call came next: reproduced on 2026-11-30 by
+  killing a local Chromium 1.5 s into page 1, exit 1. It is now a failed
+  page with `stop_reason: browser_closed`. On a cursor page the same error
+  was already a failed page, but only after `--retries` more requests
+  through the dead browser; it now stops at once, and the rows gathered
+  before it are written as before. A page that is only navigating is still
+  retried.
+
+  > **Behaviour change:** a browser that closes before page 1 is read exits
+  > **5** instead of **1**; one that closes later exits **6** with the rows
+  > gathered so far written.
+
 ## [0.2.0] - 2026-10-16
 
 > **Behaviour changes in this batch, read before upgrading a script:**
