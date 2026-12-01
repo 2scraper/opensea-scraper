@@ -510,6 +510,42 @@ def _mask_credentials(text: str) -> str:
     return _CREDENTIALS_IN_URL_RE.sub(r"\1***:***@", text or "")
 
 
+# What Playwright raises once the browser itself is gone: a remote Scraping
+# Browser that closed the session, or a local Chromium that died. Measured
+# 2026-11-27 by killing a local Chromium mid-run: `TargetClosedError`,
+# "Target page, context or browser has been closed", out of whichever page
+# call came next (wait_for_timeout, content, goto, evaluate). Over CDP
+# page.is_closed() and browser.is_connected() still reported a live browser,
+# so the exception is the only sign. A page that is merely navigating raises
+# something else and stays a quiet retry.
+_BROWSER_GONE_RE = re.compile(r"Target page, context or browser has been closed")
+
+
+def _browser_gone(exc) -> bool:
+    """True when `exc` means the browser is gone, not that a page is busy."""
+    return (type(exc).__name__ == "TargetClosedError"
+            or bool(_BROWSER_GONE_RE.search(str(exc))))
+
+
+def _browser_closed_outcome(exc, page_num: int, url: str) -> "PageOutcome":
+    """The failed page a closed browser leaves behind.
+
+    It used to escape as a traceback: exit 1, and the rows of every page
+    already read were thrown away. Nothing more can be read through a closed
+    browser, so the walk stops here as a FETCH failure — exit 6 with the
+    rows gathered so far written, exit 5 before the first one — never a
+    block (3) and never an empty result (4).
+    """
+    detail = _mask_credentials(str(exc)).splitlines()[0][:200] if str(exc) else ""
+    logger.error("Page %d: the browser closed under the fetch (%s: %s). "
+                 "Stopping here; this is a fetch failure, not a block and "
+                 "not an empty result.", page_num, type(exc).__name__, detail)
+    outcome = PageOutcome(page_num=page_num, url=url)
+    outcome.load_failed = True
+    outcome.state = "browser_closed"
+    return outcome
+
+
 def _content_when_settled(page, attempts: int = 4, pause_ms: int = 700):
     """page.content() that tolerates a page mid-navigation.
 
@@ -612,6 +648,8 @@ def _graphql_page(session, args, cursor: Optional[str], page_num: int):
                 GRAPHQL_FETCH_JS,
                 {"endpoint": GRAPHQL_ENDPOINT, "body": body})
         except (PWError, PWTimeout) as e:
+            if _browser_gone(e):
+                raise  # retrying through a closed browser cannot help
             result = {"status": 0, "text": "", "error": str(e)}
         status = (result or {}).get("status") or 0
         text = (result or {}).get("text") or ""
@@ -889,6 +927,8 @@ def _fetch_first_page(session, args, pool) -> PageOutcome:
                 load_failed = False
                 break
             except (PWTimeout, PWError) as e:
+                if _browser_gone(e):
+                    raise  # see _browser_closed_outcome
                 # A dead or misconfigured proxy raises PWError
                 # (net::ERR_PROXY_CONNECTION_FAILED), not PWTimeout —
                 # catching only the latter lets it escape as a traceback,
@@ -1199,12 +1239,19 @@ def scrape(args) -> int:
         session = _BrowserSession(pw, args, pool,
                                   remote=bool(args.cdp_endpoint)).open()
         try:
-            first = _fetch_first_page(session, args, pool)
+            try:
+                first = _fetch_first_page(session, args, pool)
+            except PWError as e:
+                if not _browser_gone(e):
+                    raise
+                first = _browser_closed_outcome(e, 1, args.url)
             outcomes.append(first)
             _report_coverage(first.products, 1, args.mode)
 
             if not first.ok:
-                stop_reason = ("page_load_timeout" if first.load_failed
+                stop_reason = ("browser_closed"
+                               if first.state == "browser_closed"
+                               else "page_load_timeout" if first.load_failed
                                else f"blocked_{first.blocked_by}")
                 blocked = first.blocked_by is not None
             elif first.state == "parser_found_nothing":
@@ -1253,28 +1300,37 @@ def scrape(args) -> int:
                                     "everything it has.", page_num - 1)
                         break
 
-                    if pool and pool.rotates_per_page():
-                        # Honoured, and said out loud: a relaunch loses the
-                        # document the cursor pages are issued from, so the
-                        # run re-navigates to page 1's URL before continuing.
-                        logger.info("--proxy-rotate per-page: rotating and "
-                                    "re-opening %s, because the cursor "
-                                    "request is issued from inside the open "
-                                    "document.", args.url)
-                        pool.advance(f"per-page rotation, page {page_num}")
-                        session.relaunch()
-                        session.page.goto(args.url, wait_until="domcontentloaded",
-                                          timeout=60000)
+                    try:
+                        if pool and pool.rotates_per_page():
+                            # Honoured, and said out loud: a relaunch loses
+                            # the document the cursor pages are issued from,
+                            # so the run re-navigates to page 1's URL before
+                            # continuing.
+                            logger.info("--proxy-rotate per-page: rotating "
+                                        "and re-opening %s, because the "
+                                        "cursor request is issued from "
+                                        "inside the open document.", args.url)
+                            pool.advance(f"per-page rotation, page {page_num}")
+                            session.relaunch()
+                            session.page.goto(args.url,
+                                              wait_until="domcontentloaded",
+                                              timeout=60000)
 
-                    time.sleep(args.delay)
-                    args.rank_offset = rank_seen + 1
-                    outcome = _graphql_page(session, args, cursor, page_num)
+                        time.sleep(args.delay)
+                        args.rank_offset = rank_seen + 1
+                        outcome = _graphql_page(session, args, cursor, page_num)
+                    except PWError as e:
+                        if not _browser_gone(e):
+                            raise
+                        outcome = _browser_closed_outcome(e, page_num, args.url)
                     feed_started = True
                     outcomes.append(outcome)
                     _report_coverage(outcome.products, page_num, args.mode)
 
                     if not outcome.ok:
-                        stop_reason = ("endpoint_error" if outcome.load_failed
+                        stop_reason = ("browser_closed"
+                                       if outcome.state == "browser_closed"
+                                       else "endpoint_error" if outcome.load_failed
                                        else f"blocked_{outcome.blocked_by}")
                         blocked = outcome.blocked_by is not None
                         break
